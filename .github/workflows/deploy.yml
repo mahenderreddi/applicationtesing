@@ -1,0 +1,127 @@
+# ================================================================
+# CI/CD Pipeline: Build → Test → Dockerize → Deploy to AWS EC2
+# Triggers on every push to the 'main' branch
+# ================================================================
+
+name: Build and Deploy to EC2
+
+on:
+  push:
+    branches:
+      - main   # Pipeline runs when you push to main
+
+jobs:
+
+  # ──────────────────────────────────────────
+  # JOB 1: BUILD & TEST
+  # ──────────────────────────────────────────
+  build:
+    name: Build & Test
+    runs-on: ubuntu-latest   # GitHub gives us a free Linux machine
+
+    steps:
+      # Step 1: Download your code onto the GitHub machine
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Step 2: Install Java 17
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      # Step 3: Cache Maven packages (speeds up pipeline — no re-download every time)
+      - name: Cache Maven packages
+        uses: actions/cache@v3
+        with:
+          path: ~/.m2
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml') }}
+          restore-keys: ${{ runner.os }}-m2
+
+      # Step 4: Run tests — if ANY test fails, pipeline stops here
+      - name: Run Tests
+        run: mvn test
+
+      # Step 5: Build the JAR file
+      - name: Build JAR
+        run: mvn clean package -DskipTests
+
+      # Step 6: Upload the JAR so next job can use it
+      - name: Upload JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-jar
+          path: target/applicationtesting-0.0.1-SNAPSHOT.jar
+
+  # ──────────────────────────────────────────
+  # JOB 2: DOCKER BUILD & PUSH
+  # ──────────────────────────────────────────
+  docker:
+    name: Docker Build & Push
+    runs-on: ubuntu-latest
+    needs: build   # Only runs if Job 1 (build) succeeded
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Download the JAR that Job 1 built
+      - name: Download JAR artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: app-jar
+          path: target/
+
+      # Login to Docker Hub using secrets stored in GitHub
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      # Build and push the Docker image
+      # Image tag: yourusername/applicationtesting:latest
+      - name: Build and Push Docker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ secrets.DOCKER_USERNAME }}/applicationtesting:latest
+
+  # ──────────────────────────────────────────
+  # JOB 3: DEPLOY TO EC2
+  # ──────────────────────────────────────────
+  deploy:
+    name: Deploy to AWS EC2
+    runs-on: ubuntu-latest
+    needs: docker   # Only runs if Job 2 (docker) succeeded
+
+    steps:
+      # SSH into your EC2 server and deploy the new Docker image
+      - name: Deploy to EC2 via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_HOST }}         # Your EC2 public IP
+          username: ${{ secrets.EC2_USER }}     # ec2-user (Amazon Linux) or ubuntu (Ubuntu)
+          key: ${{ secrets.EC2_SSH_KEY }}       # Your EC2 private key (.pem file content)
+          script: |
+            # Pull the latest Docker image from Docker Hub
+            docker pull ${{ secrets.DOCKER_USERNAME }}/applicationtesting:latest
+
+            # Stop and remove old container (if running)
+            docker stop applicationtesting || true
+            docker rm applicationtesting || true
+
+            # Start new container
+            # -d = run in background
+            # -p 8080:8080 = map EC2 port 8080 to container port 8080
+            # --name = give it a name so we can stop it by name
+            # --restart always = auto-restart if EC2 reboots
+            docker run -d \
+              -p 8080:8080 \
+              --name applicationtesting \
+              --restart always \
+              ${{ secrets.DOCKER_USERNAME }}/applicationtesting:latest
+
+            echo "✅ Deployment successful!"
